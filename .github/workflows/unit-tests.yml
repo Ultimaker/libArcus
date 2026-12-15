@@ -1,0 +1,98 @@
+name: unit-tests
+
+# Builds libArcus and runs its unit tests (including the stress tests of the sockets), on the runner(s) of your choice:
+# - Manually (workflow_dispatch): select the runner to use, GitHub-hosted or self-hosted
+# - On push to the CURA-* branches: all the GitHub-hosted runners, as a matrix
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner to run the unit tests on'
+        required: true
+        default: 'ubuntu-latest'
+        type: choice
+        options:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+          - self-hosted-Ubuntu24-X64
+          - self-hosted-Windows-X64
+          - self-hosted-macos-15
+  push:
+    branches:
+      - 'CURA-*'
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'tests/**'
+      - 'CMakeLists.txt'
+      - 'conanfile.py'
+      - 'conandata.yml'
+      - '.github/workflows/unit-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  select-runners:
+    name: Select the runners
+    runs-on: ubuntu-latest
+    outputs:
+      runners: ${{ steps.select.outputs.runners }}
+    steps:
+      - name: Select the runners
+        id: select
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo 'runners=["${{ inputs.runner }}"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'runners=["ubuntu-latest","windows-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  unit-tests:
+    name: Unit tests on ${{ matrix.runner }}
+    needs: select-runners
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.select-runners.outputs.runners) }}
+
+    steps:
+      - name: Setup the build environment
+        uses: ultimaker/cura-workflows/.github/actions/setup-build-environment@main
+        with:
+          install_system_dependencies: true
+          # WARNING Remove this once the CURA-13431_make-arcus-faster branch of conan-config is merged: it contains the settings needed for the recent Apple clang versions
+          conan_config_branch: CURA-13431_make-arcus-faster
+
+      - name: Install dependencies and build the unit tests
+        shell: bash
+        run: conan build . -s build_type=Release --build=missing --update -c tools.build:skip_test=False --profile cura.jinja
+
+      - name: Run the unit tests (Linux/Mac)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          . ../generators/conanrun.sh
+          ctest --output-on-failure -C Release --output-junit ../unit_tests_results.xml
+        working-directory: build/Release/tests
+
+      - name: Run the unit tests (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call ..\generators\conanrun.bat
+          ctest --output-on-failure -C Release --output-junit ..\unit_tests_results.xml
+        working-directory: build/Release/tests
+
+      - name: Upload the test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.runner }}
+          path: |
+            build/Release/unit_tests_results.xml
+          if-no-files-found: warn

@@ -66,6 +66,7 @@ class ArcusConan(ConanFile):
         copy(self, "CMakeLists.txt", self.recipe_folder, self.export_sources_folder)
         copy(self, "*", os.path.join(self.recipe_folder, "src"), os.path.join(self.export_sources_folder, "src"))
         copy(self, "*", os.path.join(self.recipe_folder, "include"), os.path.join(self.export_sources_folder, "include"))
+        copy(self, "*", os.path.join(self.recipe_folder, "tests"), os.path.join(self.export_sources_folder, "tests"))
 
     def config_options(self):
         super().config_options()
@@ -94,6 +95,7 @@ class ArcusConan(ConanFile):
         super().requirements()
 
         self.requires("protobuf/6.33.5", transitive_headers=True, transitive_libs=True)
+        self.requires("boost/1.88.0", transitive_headers=False, transitive_libs=False)
 
     def validate(self):
         super().validate()
@@ -115,6 +117,8 @@ class ArcusConan(ConanFile):
 
     def build_requirements(self):
         self.test_requires("standardprojectsettings/[>=0.2.0]")
+        if not self.conf.get("tools.build:skip_test", False, check_type=bool):
+            self.test_requires("gtest/1.18.0")
 
     def generate(self):
         tc = CMakeToolchain(self)
@@ -123,6 +127,7 @@ class ArcusConan(ConanFile):
 
         if is_msvc(self):
             tc.variables["USE_MSVC_RUNTIME_LIBRARY_DLL"] = not is_msvc_static_runtime(self)
+        tc.variables["ENABLE_TESTING"] = not self.conf.get("tools.build:skip_test", False, check_type=bool)
         tc.cache_variables["CMAKE_POLICY_DEFAULT_CMP0077"] = "NEW"
         self.setup_cmake_toolchain_sentry(tc)
         tc.generate()
