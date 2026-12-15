@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -22,7 +23,8 @@ typedef std::ptrdiff_t socket_size;
 /**
  * Private class that wraps the TCP socket, in a platform-independent way thanks to Boost.Asio.
  *
- * All the methods must be called from the socket thread, except wake() and abort(), which can be called from any thread.
+ * All the methods must be called from the socket thread, except wake(), close() and shutdown(), which can also be called
+ * from any other thread to interrupt a blocked call to connect() or accept().
  * No method throws, the errors are reported through the return values.
  */
 class PlatformSocket
@@ -42,9 +44,11 @@ public:
     ~PlatformSocket();
 
     /**
-     * Close the socket, and get it ready to be used again.
+     * Prepare the socket. The thread calling this method is the one that will use the socket.
+     *
+     * \return true if socket creation was successful, false if not.
      */
-    void reset();
+    bool create();
 
     /**
      * Connect to an IP address and port.
@@ -54,7 +58,7 @@ public:
      *
      * \return true if the connection was successful, false if not.
      *
-     * \note This call will block until the connection is established or fails, but it can be interrupted by abort().
+     * \note This call will block until the connection is established or fails, but it can be interrupted by close().
      */
     bool connect(const std::string& address, uint16_t port);
     /**
@@ -79,13 +83,13 @@ public:
      *
      * \return true if successful, false if not.
      *
-     * \note This call will block until there is a connection waiting to be accepted, but it can be interrupted by abort().
+     * \note This call will block until there is a connection waiting to be accepted, but it can be interrupted by close().
      */
     bool accept();
     /**
      * Close the socket.
      *
-     * \return true if successful, false if not.
+     * \return true if successful, false if not (always true if called from another thread, as the socket is closed asynchronously).
      */
     bool close();
     /**
@@ -120,13 +124,10 @@ public:
      *
      * \param size The amount of data to write.
      * \param data A pointer to the data to send.
-     * \param on_readable Optional function to call when the data cannot be sent for now, because the other side is not
-     * receiving it, and something has been received in the meantime. It must receive it, so that the two sides never
-     * block each other while both of them are sending a lot of data.
      *
      * \return The amount of bytes written, or -1 if an error occurred.
      */
-    socket_size writeBytes(std::size_t size, const char* data, const std::function<void()>& on_readable = nullptr);
+    socket_size writeBytes(std::size_t size, const char* data);
     /**
      * Read an unsigned 32-bit integer from the socket.
      *
@@ -159,6 +160,13 @@ public:
     bool setReceiveTimeout(int timeout);
 
     /**
+     * Set a function to call when the data to write cannot be sent for now, because the other side is not receiving it,
+     * and something has been received in the meantime. It must receive that data, so that the two sides never block each
+     * other while both of them are sending a lot of data.
+     */
+    void setReceiveHandler(const std::function<void()>& handler);
+
+    /**
      * Wait until there is something to read on the socket, or until wake() is called.
      *
      * The thread sleeps during the wait, there is no polling.
@@ -166,7 +174,7 @@ public:
      * \param timeout The maximum amount of time in milliseconds to wait.
      *
      * \return true if there is data (or a connection event) waiting on the socket, false if the timeout
-     * has elapsed or if the wait was interrupted by wake().
+     * has elapsed or if wake() has been called since the last wait.
      *
      * \note Unlike the read-related methods, this one does not consume any data.
      */
@@ -175,17 +183,10 @@ public:
     /**
      * Interrupt a thread that is waiting in waitForReadable(), e.g. because there is something new to send.
      *
-     * This method can be called from any thread. If no thread is waiting, the next call to waitForReadable()
-     * returns immediately.
+     * This method can be called from any thread. The request is kept until the next call to waitForReadable(), which
+     * returns immediately if there was none.
      */
     void wake();
-
-    /**
-     * Interrupt a thread that is blocked in connect() or accept(), and close the socket.
-     *
-     * This method can be called from any thread.
-     */
-    void abort();
 
     /**
      * Return the last error code as reported by the underlying platform.
@@ -215,18 +216,28 @@ private:
     bool waitReadable(int timeout, bool interruptible);
 
     /**
-     * Wait until it is possible to send more data, which is only a hint: the caller has to try to send again. If on_readable
-     * is set, it is called as soon as there is something to receive, as the other side may be waiting for it before it
-     * can receive our data.
+     * Wait until it is possible to send more data, which is only a hint: the caller has to try to send again. The receive
+     * handler is called as soon as there is something to receive, as the other side may be waiting for it before it can
+     * receive our data.
      *
      * \return false if the socket cannot be used anymore.
      */
-    bool waitWritable(const std::function<void()>& on_readable);
+    bool waitWritable();
 
     /**
-     * Start the operations that notify when it is possible to send more data, and when there is something to receive if on_readable is set.
+     * Start the operations that notify when it is possible to send more data, and when there is something to receive.
      */
-    void startWaitsForWriting(const std::function<void()>& on_readable);
+    void startWaitsForWriting();
+
+    /**
+     * Close the socket right now. Must be called from the socket thread.
+     */
+    bool closeNow();
+
+    /**
+     * Is the current thread the one that uses the socket? If it is not known yet, which is the case before the socket is created, it is considered so.
+     */
+    bool isSocketThread() const;
 
     /**
      * Run the I/O context until the given flag is set, which is done by the completion handler of the pending operation.
@@ -249,8 +260,10 @@ private:
     bool _readable; ///< Set by the operation waiting for the socket to be readable.
     bool _write_wait_pending; ///< Is there an operation waiting for the socket to be writable?
     bool _writable; ///< Set by the operation waiting for the socket to be writable.
-    std::atomic<bool> _aborted; ///< Has abort() been called? In that case no connection can be made.
-    std::atomic<bool> _wake_pending; ///< Is there a wake-up request that has not been handled yet?
+    std::atomic<std::thread::id> _socket_thread; ///< The thread that uses the socket, once it is created.
+    std::function<void()> _receive_handler; ///< Called to receive data while the sending is blocked.
+    std::atomic<bool> _wake_requested; ///< Has wake() been called since the last wait?
+    std::atomic<bool> _wake_pending; ///< Is there a wake-up operation that has not been handled yet?
     std::atomic<int> _last_error; ///< Last error code reported by the system.
 };
 } // namespace Private

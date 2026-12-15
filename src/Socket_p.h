@@ -7,7 +7,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
-#include <functional>
 #include <iostream>
 #include <list>
 #include <mutex>
@@ -55,10 +54,12 @@ class Socket::Private
 public:
     Private() : state(SocketState::Initial), next_state(SocketState::Initial), received_close(false), port(0), thread(nullptr)
     {
+        // The sending is blocked if the other side does not receive, so we have to receive the data it may be sending to us
+        platform_socket.setReceiveHandler([this]() { receiveNextMessage(); });
     }
 
     void run();
-    void sendMessage(const MessagePtr& message, bool receive_while_blocked);
+    void sendMessage(const MessagePtr& message);
     void receiveNextMessage();
     void handleMessage(const std::shared_ptr<WireMessage>& wire_message);
     void checkConnectionState();
@@ -171,7 +172,11 @@ void Socket::Private::run()
         {
         case SocketState::Connecting:
         {
-            if (! platform_socket.connect(address, port))
+            if (! platform_socket.create())
+            {
+                fatalError(ErrorCode::CreationError, "Could not create a socket");
+            }
+            else if (! platform_socket.connect(address, port))
             {
                 fatalError(ErrorCode::ConnectFailedError, "Could not connect to the given address");
             }
@@ -191,7 +196,11 @@ void Socket::Private::run()
         }
         case SocketState::Opening:
         {
-            if (! platform_socket.bind(address, port))
+            if (! platform_socket.create())
+            {
+                fatalError(ErrorCode::CreationError, "Could not create a socket");
+            }
+            else if (! platform_socket.bind(address, port))
             {
                 fatalError(ErrorCode::BindFailedError, "Could not bind to the given address and port");
             }
@@ -237,20 +246,12 @@ void Socket::Private::run()
 
             for (auto message : messagesToSend)
             {
-                sendMessage(message, true);
-            }
-
-            // Sending can take a long time, and the wake-up requests received in the meantime are not kept, so if there are
-            // new messages to send we cannot sleep.
-            bool more_to_send;
-            {
-                std::lock_guard<std::mutex> lock(sendQueueMutex);
-                more_to_send = ! sendQueue.empty();
+                sendMessage(message);
             }
 
             // Sleep until there is something to receive. The wait is interrupted as soon as there is a new message to send,
             // and it is also limited so that the keepalive packets keep being sent.
-            if (platform_socket.waitForReadable(more_to_send ? 0 : keep_alive_rate))
+            if (platform_socket.waitForReadable(keep_alive_rate))
             {
                 receiveNextMessage();
             }
@@ -279,7 +280,7 @@ void Socket::Private::run()
 
                 for (auto message : messagesToSend)
                 {
-                    sendMessage(message, false);
+                    sendMessage(message);
                 }
 
                 // Communicate to the other side that we want to close.
@@ -341,37 +342,33 @@ void Socket::Private::run()
 }
 
 // Send a message to the connected socket.
-void Socket::Private::sendMessage(const MessagePtr& message, bool receive_while_blocked)
+void Socket::Private::sendMessage(const MessagePtr& message)
 {
-    // The whole message (header, size, type and data) is built in a single buffer, so that it is sent at once
-    const size_t message_size = message->ByteSizeLong();
-    const uint32_t type_id = message_types.getMessageTypeId(message);
     const uint32_t header = (ARCUS_SIGNATURE << 16) | (VERSION_MAJOR << 8) | (VERSION_MINOR);
-    constexpr size_t prefix_size = 3 * sizeof(uint32_t);
-
-    std::string buffer;
-    buffer.resize(prefix_size + message_size);
-    const uint32_t prefix[3] = { header, static_cast<uint32_t>(message_size), type_id };
-    for (size_t i = 0; i < 3; ++i)
+    if (platform_socket.writeUInt32(header) == -1)
     {
-        // Network byte order
-        buffer[i * 4] = static_cast<char>((prefix[i] >> 24) & 0xff);
-        buffer[i * 4 + 1] = static_cast<char>((prefix[i] >> 16) & 0xff);
-        buffer[i * 4 + 2] = static_cast<char>((prefix[i] >> 8) & 0xff);
-        buffer[i * 4 + 3] = static_cast<char>(prefix[i] & 0xff);
-    }
-
-    if (! message->SerializeToArray(&buffer[prefix_size], static_cast<int>(message_size)))
-    {
-        error(ErrorCode::SendFailedError, "Could not serialize the message");
+        error(ErrorCode::SendFailedError, "Could not send message header");
         return;
     }
 
-    // If the other side is not receiving the data, it may be waiting for us to receive its own data, so receive it in the meantime
-    const std::function<void()> on_readable = receive_while_blocked ? std::function<void()>([this]() { receiveNextMessage(); }) : nullptr;
-    if (platform_socket.writeBytes(buffer.size(), buffer.data(), on_readable) == -1)
+    const size_t message_size = message->ByteSizeLong();
+    if (platform_socket.writeUInt32(static_cast<uint32_t>(message_size)) == -1)
     {
-        error(ErrorCode::SendFailedError, "Could not send message");
+        error(ErrorCode::SendFailedError, "Could not send message size");
+        return;
+    }
+
+    const uint32_t type_id = message_types.getMessageTypeId(message);
+    if (platform_socket.writeUInt32(type_id) == -1)
+    {
+        error(ErrorCode::SendFailedError, "Could not send message type");
+        return;
+    }
+
+    const std::string data = message->SerializeAsString();
+    if (platform_socket.writeBytes(data.size(), data.data()) == -1)
+    {
+        error(ErrorCode::SendFailedError, "Could not send message data");
         return;
     }
 
@@ -391,13 +388,7 @@ void Socket::Private::receiveNextMessage()
     if (current_message->state == WireMessage::MessageState::Header)
     {
         uint32_t header = 0;
-        if (platform_socket.readUInt32(&header) == -1)
-        {
-            // The socket is readable but we cannot get anything from it, which means that the other side is gone
-            error(ErrorCode::ConnectionResetError, "Connection reset by peer");
-            next_state = SocketState::Closing;
-            return;
-        }
+        platform_socket.readUInt32(&header);
 
         if (header == 0) // Keep-alive, just return
         {

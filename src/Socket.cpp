@@ -141,7 +141,6 @@ void Socket::reset()
         d->thread = nullptr;
     }
 
-    d->platform_socket.reset();
     d->state = SocketState::Initial;
     d->next_state = SocketState::Initial;
     clearError();
@@ -196,14 +195,16 @@ void Socket::close()
         // Wait with closing until we properly clear the send queue.
         while (d->state == SocketState::Closing)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
     else
     {
         // We are still in an unconnected state but want to abort any connection
-        // attempt. So make sure the blocking calls like accept() exit, and close the socket.
-        d->platform_socket.abort();
+        // attempt. So disable any communication on the socket to make sure calls
+        // like accept() exit, then close the socket.
+        d->platform_socket.shutdown(PlatformSocket::ShutdownDirection::ShutdownBoth);
+        d->platform_socket.close();
         d->next_state = SocketState::Closed;
     }
 
@@ -233,10 +234,8 @@ bool Socket::sendMessage(MessagePtr message)
         return false;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(d->sendQueueMutex);
-        d->sendQueue.push_back(message);
-    }
+    std::lock_guard<std::mutex> lock(d->sendQueueMutex);
+    d->sendQueue.push_back(message);
 
     // Make sure the message is sent right now, and not after the socket thread has finished waiting for incoming data
     d->platform_socket.wake();

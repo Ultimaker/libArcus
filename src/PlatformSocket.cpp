@@ -41,7 +41,8 @@ PlatformSocket::PlatformSocket()
     , _readable(false)
     , _write_wait_pending(false)
     , _writable(false)
-    , _aborted(false)
+    , _socket_thread(std::thread::id())
+    , _wake_requested(false)
     , _wake_pending(false)
     , _last_error(0)
 {
@@ -49,22 +50,29 @@ PlatformSocket::PlatformSocket()
 
 PlatformSocket::~PlatformSocket()
 {
-    close();
+    closeNow();
 }
 
-void PlatformSocket::reset()
+bool PlatformSocket::create()
 {
-    close();
-    _aborted = false;
+    // The actual socket is opened when connecting or binding, and from now on only this thread uses it
+    _socket_thread = std::this_thread::get_id();
+
+    // Forget anything that was asked for a previous use of the socket
+    _wake_requested = false;
+    _io.restart();
+    _io.poll();
+    return true;
+}
+
+bool PlatformSocket::isSocketThread() const
+{
+    const std::thread::id socket_thread = _socket_thread;
+    return socket_thread == std::thread::id() || socket_thread == std::this_thread::get_id();
 }
 
 bool PlatformSocket::connect(const std::string& address, uint16_t port)
 {
-    if (_aborted)
-    {
-        return false;
-    }
-
     error_code ec;
     const asio::ip::address_v4 ip = asio::ip::make_address_v4(address, ec);
     if (ec)
@@ -133,11 +141,6 @@ bool PlatformSocket::listen(int backlog)
 
 bool PlatformSocket::accept()
 {
-    if (_aborted)
-    {
-        return false;
-    }
-
     error_code ec;
     bool done = false;
     _acceptor.async_accept(_socket,
@@ -164,6 +167,19 @@ bool PlatformSocket::accept()
 
 bool PlatformSocket::close()
 {
+    if (! isSocketThread())
+    {
+        // The socket thread may be blocked, e.g. in accept(), and it is the only one that can safely use the socket. It will
+        // complete the pending operation with an error as soon as it handles this request.
+        asio::post(_io, [this]() { closeNow(); });
+        return true;
+    }
+
+    return closeNow();
+}
+
+bool PlatformSocket::closeNow()
+{
     error_code ec;
     error_code ignored;
     _socket.close(ec);
@@ -188,6 +204,12 @@ bool PlatformSocket::close()
 
 bool PlatformSocket::shutdown(PlatformSocket::ShutdownDirection direction)
 {
+    if (! isSocketThread())
+    {
+        asio::post(_io, [this, direction]() { shutdown(direction); });
+        return true;
+    }
+
     tcp::socket::shutdown_type type = tcp::socket::shutdown_both;
     switch (direction)
     {
@@ -240,7 +262,7 @@ socket_size PlatformSocket::writeUInt32(uint32_t data)
     return writeBytes(bytes.size(), bytes.data());
 }
 
-socket_size PlatformSocket::writeBytes(std::size_t size, const char* data, const std::function<void()>& on_readable)
+socket_size PlatformSocket::writeBytes(std::size_t size, const char* data)
 {
     std::size_t written = 0;
     bool retry_after_wait_started = false;
@@ -257,7 +279,7 @@ socket_size PlatformSocket::writeBytes(std::size_t size, const char* data, const
         if (ec == asio::error::would_block || ec == asio::error::try_again)
         {
             // The system buffer is full, we have to wait for the other side to receive the data
-            startWaitsForWriting(on_readable);
+            startWaitsForWriting();
             if (! retry_after_wait_started)
             {
                 // The buffer may have been emptied between the failure and the start of the waits, which does not trigger the events. So try again before waiting.
@@ -265,7 +287,7 @@ socket_size PlatformSocket::writeBytes(std::size_t size, const char* data, const
                 continue;
             }
 
-            if (! waitWritable(on_readable))
+            if (! waitWritable())
             {
                 return -1;
             }
@@ -280,7 +302,7 @@ socket_size PlatformSocket::writeBytes(std::size_t size, const char* data, const
     return static_cast<socket_size>(written);
 }
 
-void PlatformSocket::startWaitsForWriting(const std::function<void()>& on_readable)
+void PlatformSocket::startWaitsForWriting()
 {
     if (! _write_wait_pending)
     {
@@ -293,7 +315,7 @@ void PlatformSocket::startWaitsForWriting(const std::function<void()>& on_readab
                                _writable = ec != asio::error::operation_aborted;
                            });
     }
-    if (on_readable && ! _wait_pending)
+    if (_receive_handler && ! _wait_pending)
     {
         _wait_pending = true;
         _readable = false;
@@ -306,17 +328,17 @@ void PlatformSocket::startWaitsForWriting(const std::function<void()>& on_readab
     }
 }
 
-bool PlatformSocket::waitWritable(const std::function<void()>& on_readable)
+bool PlatformSocket::waitWritable()
 {
     if (! _socket.is_open())
     {
         return false;
     }
 
-    if (on_readable && isReadableNow())
+    if (_receive_handler && isReadableNow())
     {
         _readable = false;
-        on_readable();
+        _receive_handler();
         return true; // Try to send again
     }
 
@@ -325,12 +347,12 @@ bool PlatformSocket::waitWritable(const std::function<void()>& on_readable)
     _io.run_one_for(std::chrono::milliseconds(100));
 
     _writable = false;
-    if (on_readable && _readable)
+    if (_receive_handler && _readable)
     {
         _readable = false;
         if (isReadableNow())
         {
-            on_readable();
+            _receive_handler();
         }
     }
 
@@ -417,6 +439,11 @@ bool PlatformSocket::setReceiveTimeout(int timeout)
     return true;
 }
 
+void PlatformSocket::setReceiveHandler(const std::function<void()>& handler)
+{
+    _receive_handler = handler;
+}
+
 bool PlatformSocket::waitForReadable(int timeout)
 {
     return waitReadable(timeout, true);
@@ -445,6 +472,12 @@ bool PlatformSocket::waitReadable(int timeout, bool interruptible)
         {
             _readable = false;
             return true;
+        }
+
+        // A wake-up request received while we were busy (e.g. sending) is not lost
+        if (interruptible && _wake_requested.exchange(false))
+        {
+            return false;
         }
 
         if (! _wait_pending)
@@ -489,7 +522,8 @@ bool PlatformSocket::waitReadable(int timeout, bool interruptible)
 
         if (interruptible)
         {
-            // Woken up
+            // Woken up, or spurious event
+            _wake_requested.exchange(false);
             return false;
         }
     }
@@ -497,23 +531,13 @@ bool PlatformSocket::waitReadable(int timeout, bool interruptible)
 
 void PlatformSocket::wake()
 {
-    // A single pending request is enough, however many messages are sent in the meantime
+    _wake_requested = true;
+
+    // A single pending operation is enough, however many messages are sent in the meantime
     if (! _wake_pending.exchange(true))
     {
         asio::post(_io, [this]() { _wake_pending = false; });
     }
-}
-
-void PlatformSocket::abort()
-{
-    _aborted = true;
-    asio::post(_io,
-               [this]()
-               {
-                   error_code ignored;
-                   _acceptor.close(ignored);
-                   _socket.close(ignored);
-               });
 }
 
 void PlatformSocket::runUntil(const bool& done)
