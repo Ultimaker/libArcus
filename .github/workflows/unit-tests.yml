@@ -72,11 +72,20 @@ jobs:
         shell: bash
         run: conan build . -s build_type=Release --build=missing --update -c tools.build:skip_test=False --profile cura.jinja
 
-      - name: Run the unit tests
+      - name: Run the unit tests (Linux/Mac)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           . ../generators/conanrun.sh
           ctest --output-on-failure -C Release --output-junit ../unit_tests_results.xml
+        working-directory: build/Release/tests
+
+      - name: Run the unit tests (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call ..\generators\conanrun.bat
+          ctest --output-on-failure -C Release --output-junit ..\unit_tests_results.xml
         working-directory: build/Release/tests
 
       - name: Upload the test results
