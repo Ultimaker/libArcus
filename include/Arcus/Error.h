@@ -14,7 +14,7 @@ namespace Arcus
 enum class ErrorCode
 {
     UnknownError, ///< An unknown error occurred.
-    CreationError, ///< Socket creation failed.
+    CreationError, ///< Socket creation failed (obsolete)
     ConnectFailedError, ///< Connection failed.
     BindFailedError, ///< Bind to IP and port failed.
     AcceptFailedError, ///< Accepting an incoming connection failed.

@@ -141,6 +141,7 @@ void Socket::reset()
         d->thread = nullptr;
     }
 
+    d->platform_socket.reset();
     d->state = SocketState::Initial;
     d->next_state = SocketState::Initial;
     clearError();
@@ -172,7 +173,17 @@ void Socket::close()
     {
         // Silently ignore this, as calling close on an already closed socket should be fine.
         d->state = SocketState::Closed;
-        d->message_received_condition_variable.notify_all();
+
+        // The thread has ended (or is just about to), but it has to be joined, otherwise destroying the thread object
+        // when the socket is destroyed terminates the application. This is the case when the other side has closed first.
+        if (d->thread && d->thread->joinable() && d->thread->get_id() != std::this_thread::get_id())
+        {
+            d->thread->join();
+            delete d->thread;
+            d->thread = nullptr;
+        }
+
+        d->notifyReceivers();
         return;
     }
 
@@ -180,20 +191,19 @@ void Socket::close()
     {
         // Make the socket request close.
         d->next_state = SocketState::Closing;
+        d->platform_socket.wake();
 
         // Wait with closing until we properly clear the send queue.
         while (d->state == SocketState::Closing)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
     else
     {
         // We are still in an unconnected state but want to abort any connection
-        // attempt. So disable any communication on the socket to make sure calls
-        // like accept() exit, then close the socket.
-        d->platform_socket.shutdown(PlatformSocket::ShutdownDirection::ShutdownBoth);
-        d->platform_socket.close();
+        // attempt. So make sure the blocking calls like accept() exit, and close the socket.
+        d->platform_socket.abort();
         d->next_state = SocketState::Closed;
     }
 
@@ -206,7 +216,7 @@ void Socket::close()
 
     // Notify all in case of closing because the waiting threads need to know
     // that this socket has been closed and they should not wait any more.
-    d->message_received_condition_variable.notify_all();
+    d->notifyReceivers();
 }
 
 bool Socket::sendMessage(MessagePtr message)
@@ -223,8 +233,13 @@ bool Socket::sendMessage(MessagePtr message)
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(d->sendQueueMutex);
-    d->sendQueue.push_back(message);
+    {
+        std::lock_guard<std::mutex> lock(d->sendQueueMutex);
+        d->sendQueue.push_back(message);
+    }
+
+    // Make sure the message is sent right now, and not after the socket thread has finished waiting for incoming data
+    d->platform_socket.wake();
     return true;
 }
 
@@ -241,6 +256,12 @@ MessagePtr Socket::takeNextMessage()
             d->receiveQueue.pop_front();
             return next;
         }
+    }
+
+    // Nothing will ever be received if the socket is closed
+    if (d->state == SocketState::Closed || d->state == SocketState::Error)
+    {
+        return nullptr;
     }
 
     // For a blocking call, wait until the receive queue available signal gets triggered and fetch the first message

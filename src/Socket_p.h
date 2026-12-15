@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <list>
 #include <mutex>
@@ -14,19 +15,6 @@
 #include <thread>
 #include <unordered_map>
 #include <cstdint>
-
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <unistd.h>
-#endif
 
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
@@ -70,10 +58,20 @@ public:
     }
 
     void run();
-    void sendMessage(const MessagePtr& message);
+    void sendMessage(const MessagePtr& message, bool receive_while_blocked);
     void receiveNextMessage();
     void handleMessage(const std::shared_ptr<WireMessage>& wire_message);
     void checkConnectionState();
+
+    // Wake up the threads waiting for messages in takeNextMessage(), because there is a new message or the socket is closed.
+    // The mutex is taken first, so that a thread that has just checked that there is nothing to take but is not waiting yet cannot miss the notification.
+    void notifyReceivers()
+    {
+        {
+            std::lock_guard<std::mutex> lock(receiveQueueMutexBlock);
+        }
+        message_received_condition_variable.notify_all();
+    }
 
 #ifdef ARCUS_DEBUG
     void debug(const std::string& message);
@@ -173,11 +171,7 @@ void Socket::Private::run()
         {
         case SocketState::Connecting:
         {
-            if (! platform_socket.create())
-            {
-                fatalError(ErrorCode::CreationError, "Could not create a socket");
-            }
-            else if (! platform_socket.connect(address, port))
+            if (! platform_socket.connect(address, port))
             {
                 fatalError(ErrorCode::ConnectFailedError, "Could not connect to the given address");
             }
@@ -197,11 +191,7 @@ void Socket::Private::run()
         }
         case SocketState::Opening:
         {
-            if (! platform_socket.create())
-            {
-                fatalError(ErrorCode::CreationError, "Could not create a socket");
-            }
-            else if (! platform_socket.bind(address, port))
+            if (! platform_socket.bind(address, port))
             {
                 fatalError(ErrorCode::BindFailedError, "Could not bind to the given address and port");
             }
@@ -247,10 +237,23 @@ void Socket::Private::run()
 
             for (auto message : messagesToSend)
             {
-                sendMessage(message);
+                sendMessage(message, true);
             }
 
-            receiveNextMessage();
+            // Sending can take a long time, and the wake-up requests received in the meantime are not kept, so if there are
+            // new messages to send we cannot sleep.
+            bool more_to_send;
+            {
+                std::lock_guard<std::mutex> lock(sendQueueMutex);
+                more_to_send = ! sendQueue.empty();
+            }
+
+            // Sleep until there is something to receive. The wait is interrupted as soon as there is a new message to send,
+            // and it is also limited so that the keepalive packets keep being sent.
+            if (platform_socket.waitForReadable(more_to_send ? 0 : keep_alive_rate))
+            {
+                receiveNextMessage();
+            }
 
             if (next_state != SocketState::Error)
             {
@@ -276,7 +279,7 @@ void Socket::Private::run()
 
                 for (auto message : messagesToSend)
                 {
-                    sendMessage(message);
+                    sendMessage(message, false);
                 }
 
                 // Communicate to the other side that we want to close.
@@ -334,37 +337,41 @@ void Socket::Private::run()
         }
     }
 
-    message_received_condition_variable.notify_all();
+    notifyReceivers();
 }
 
 // Send a message to the connected socket.
-void Socket::Private::sendMessage(const MessagePtr& message)
+void Socket::Private::sendMessage(const MessagePtr& message, bool receive_while_blocked)
 {
-    const uint32_t header = (ARCUS_SIGNATURE << 16) | (VERSION_MAJOR << 8) | (VERSION_MINOR);
-    if (platform_socket.writeUInt32(header) == -1)
-    {
-        error(ErrorCode::SendFailedError, "Could not send message header");
-        return;
-    }
-
+    // The whole message (header, size, type and data) is built in a single buffer, so that it is sent at once
     const size_t message_size = message->ByteSizeLong();
-    if (platform_socket.writeUInt32(static_cast<uint32_t>(message_size)) == -1)
-    {
-        error(ErrorCode::SendFailedError, "Could not send message size");
-        return;
-    }
-
     const uint32_t type_id = message_types.getMessageTypeId(message);
-    if (platform_socket.writeUInt32(type_id) == -1)
+    const uint32_t header = (ARCUS_SIGNATURE << 16) | (VERSION_MAJOR << 8) | (VERSION_MINOR);
+    constexpr size_t prefix_size = 3 * sizeof(uint32_t);
+
+    std::string buffer;
+    buffer.resize(prefix_size + message_size);
+    const uint32_t prefix[3] = { header, static_cast<uint32_t>(message_size), type_id };
+    for (size_t i = 0; i < 3; ++i)
     {
-        error(ErrorCode::SendFailedError, "Could not send message type");
+        // Network byte order
+        buffer[i * 4] = static_cast<char>((prefix[i] >> 24) & 0xff);
+        buffer[i * 4 + 1] = static_cast<char>((prefix[i] >> 16) & 0xff);
+        buffer[i * 4 + 2] = static_cast<char>((prefix[i] >> 8) & 0xff);
+        buffer[i * 4 + 3] = static_cast<char>(prefix[i] & 0xff);
+    }
+
+    if (! message->SerializeToArray(&buffer[prefix_size], static_cast<int>(message_size)))
+    {
+        error(ErrorCode::SendFailedError, "Could not serialize the message");
         return;
     }
 
-    const std::string data = message->SerializeAsString();
-    if (platform_socket.writeBytes(data.size(), data.data()) == -1)
+    // If the other side is not receiving the data, it may be waiting for us to receive its own data, so receive it in the meantime
+    const std::function<void()> on_readable = receive_while_blocked ? std::function<void()>([this]() { receiveNextMessage(); }) : nullptr;
+    if (platform_socket.writeBytes(buffer.size(), buffer.data(), on_readable) == -1)
     {
-        error(ErrorCode::SendFailedError, "Could not send message data");
+        error(ErrorCode::SendFailedError, "Could not send message");
         return;
     }
 
@@ -384,7 +391,13 @@ void Socket::Private::receiveNextMessage()
     if (current_message->state == WireMessage::MessageState::Header)
     {
         uint32_t header = 0;
-        platform_socket.readUInt32(&header);
+        if (platform_socket.readUInt32(&header) == -1)
+        {
+            // The socket is readable but we cannot get anything from it, which means that the other side is gone
+            error(ErrorCode::ConnectionResetError, "Connection reset by peer");
+            next_state = SocketState::Closing;
+            return;
+        }
 
         if (header == 0) // Keep-alive, just return
         {
@@ -553,7 +566,7 @@ void Socket::Private::handleMessage(const std::shared_ptr<WireMessage>& wire_mes
         listener->messageReceived();
     }
 
-    message_received_condition_variable.notify_all();
+    notifyReceivers();
 }
 
 // Send a keepalive packet to check whether we are still connected.
