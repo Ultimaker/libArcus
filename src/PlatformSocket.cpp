@@ -34,17 +34,17 @@ uint32_t decodeUInt32(const std::array<char, 4>& bytes)
 } // namespace
 
 PlatformSocket::PlatformSocket()
-    : _socket(_io)
-    , _acceptor(_io)
-    , _receive_timeout(250)
-    , _wait_pending(false)
-    , _readable(false)
-    , _write_wait_pending(false)
-    , _writable(false)
-    , _socket_thread(std::thread::id())
-    , _wake_requested(false)
-    , _wake_pending(false)
-    , _last_error(0)
+    : socket_(io_)
+    , acceptor_(io_)
+    , receive_timeout_(250)
+    , wait_pending_(false)
+    , readable_(false)
+    , write_wait_pending_(false)
+    , writable_(false)
+    , socket_thread_(std::thread::id())
+    , wake_requested_(false)
+    , wake_pending_(false)
+    , last_error_(0)
 {
 }
 
@@ -56,18 +56,18 @@ PlatformSocket::~PlatformSocket()
 bool PlatformSocket::create()
 {
     // The actual socket is opened when connecting or binding, and from now on only this thread uses it
-    _socket_thread = std::this_thread::get_id();
+    socket_thread_ = std::this_thread::get_id();
 
     // Forget anything that was asked for a previous use of the socket
-    _wake_requested = false;
-    _io.restart();
-    _io.poll();
+    wake_requested_ = false;
+    io_.restart();
+    io_.poll();
     return true;
 }
 
 bool PlatformSocket::isSocketThread() const
 {
-    const std::thread::id socket_thread = _socket_thread;
+    const std::thread::id socket_thread = socket_thread_;
     return socket_thread == std::thread::id() || socket_thread == std::this_thread::get_id();
 }
 
@@ -77,12 +77,12 @@ bool PlatformSocket::connect(const std::string& address, uint16_t port)
     const asio::ip::address_v4 ip = asio::ip::make_address_v4(address, ec);
     if (ec)
     {
-        _last_error = ec.value();
+        last_error_ = ec.value();
         return false;
     }
 
     bool done = false;
-    _socket.async_connect(tcp::endpoint(ip, port),
+    socket_.async_connect(tcp::endpoint(ip, port),
                           [&](const error_code& result)
                           {
                               ec = result;
@@ -92,9 +92,9 @@ bool PlatformSocket::connect(const std::string& address, uint16_t port)
 
     if (ec)
     {
-        _last_error = ec.value();
+        last_error_ = ec.value();
         error_code ignored;
-        _socket.close(ignored);
+        socket_.close(ignored);
         return false;
     }
 
@@ -109,17 +109,17 @@ bool PlatformSocket::bind(const std::string& address, uint16_t port)
     if (! ec)
     {
         const tcp::endpoint endpoint(ip, port);
-        _acceptor.open(endpoint.protocol(), ec);
+        acceptor_.open(endpoint.protocol(), ec);
         if (! ec)
         {
             // The reuse of the address is deliberately not enabled, so that binding fails if the port is already used
-            _acceptor.bind(endpoint, ec);
+            acceptor_.bind(endpoint, ec);
         }
     }
 
     if (ec)
     {
-        _last_error = ec.value();
+        last_error_ = ec.value();
         return false;
     }
 
@@ -129,10 +129,10 @@ bool PlatformSocket::bind(const std::string& address, uint16_t port)
 bool PlatformSocket::listen(int backlog)
 {
     error_code ec;
-    _acceptor.listen(backlog, ec);
+    acceptor_.listen(backlog, ec);
     if (ec)
     {
-        _last_error = ec.value();
+        last_error_ = ec.value();
         return false;
     }
 
@@ -143,7 +143,7 @@ bool PlatformSocket::accept()
 {
     error_code ec;
     bool done = false;
-    _acceptor.async_accept(_socket,
+    acceptor_.async_accept(socket_,
                            [&](const error_code& result)
                            {
                                ec = result;
@@ -153,11 +153,11 @@ bool PlatformSocket::accept()
 
     // We don't want any other connection
     error_code ignored;
-    _acceptor.close(ignored);
+    acceptor_.close(ignored);
 
     if (ec)
     {
-        _last_error = ec.value();
+        last_error_ = ec.value();
         return false;
     }
 
@@ -171,7 +171,7 @@ bool PlatformSocket::close()
     {
         // The socket thread may be blocked, e.g. in accept(), and it is the only one that can safely use the socket. It will
         // complete the pending operation with an error as soon as it handles this request.
-        asio::post(_io, [this]() { closeNow(); });
+        asio::post(io_, [this]() { closeNow(); });
         return true;
     }
 
@@ -182,20 +182,20 @@ bool PlatformSocket::closeNow()
 {
     error_code ec;
     error_code ignored;
-    _socket.close(ec);
-    _acceptor.close(ignored);
+    socket_.close(ec);
+    acceptor_.close(ignored);
 
     // Let the handlers of the operations that have just been cancelled complete
-    _io.restart();
-    _io.poll();
-    _wait_pending = false;
-    _readable = false;
-    _write_wait_pending = false;
-    _writable = false;
+    io_.restart();
+    io_.poll();
+    wait_pending_ = false;
+    readable_ = false;
+    write_wait_pending_ = false;
+    writable_ = false;
 
     if (ec)
     {
-        _last_error = ec.value();
+        last_error_ = ec.value();
         return false;
     }
 
@@ -206,7 +206,7 @@ bool PlatformSocket::shutdown(PlatformSocket::ShutdownDirection direction)
 {
     if (! isSocketThread())
     {
-        asio::post(_io, [this, direction]() { shutdown(direction); });
+        asio::post(io_, [this, direction]() { shutdown(direction); });
         return true;
     }
 
@@ -225,10 +225,10 @@ bool PlatformSocket::shutdown(PlatformSocket::ShutdownDirection direction)
     }
 
     error_code ec;
-    _socket.shutdown(type, ec);
+    socket_.shutdown(type, ec);
     if (ec)
     {
-        _last_error = ec.value();
+        last_error_ = ec.value();
         return false;
     }
 
@@ -240,10 +240,10 @@ void PlatformSocket::flush()
     std::vector<char> buffer(4096);
     error_code ec;
 
-    std::size_t available = _socket.available(ec);
+    std::size_t available = socket_.available(ec);
     while (! ec && available > 0)
     {
-        const std::size_t read = _socket.read_some(asio::buffer(buffer.data(), std::min(available, buffer.size())), ec);
+        const std::size_t read = socket_.read_some(asio::buffer(buffer.data(), std::min(available, buffer.size())), ec);
         if (ec)
         {
             break;
@@ -251,7 +251,7 @@ void PlatformSocket::flush()
         available -= std::min(available, read);
         if (available == 0)
         {
-            available = _socket.available(ec);
+            available = socket_.available(ec);
         }
     }
 }
@@ -269,7 +269,7 @@ socket_size PlatformSocket::writeBytes(std::size_t size, const char* data)
     while (written < size)
     {
         error_code ec;
-        const std::size_t sent = _socket.write_some(asio::buffer(data + written, size - written), ec);
+        const std::size_t sent = socket_.write_some(asio::buffer(data + written, size - written), ec);
         written += sent;
         if (sent > 0)
         {
@@ -294,7 +294,7 @@ socket_size PlatformSocket::writeBytes(std::size_t size, const char* data)
         }
         else if (ec)
         {
-            _last_error = ec.value();
+            last_error_ = ec.value();
             return -1;
         }
     }
@@ -304,73 +304,73 @@ socket_size PlatformSocket::writeBytes(std::size_t size, const char* data)
 
 void PlatformSocket::startWaitsForWriting()
 {
-    if (! _write_wait_pending)
+    if (! write_wait_pending_)
     {
-        _write_wait_pending = true;
-        _writable = false;
-        _socket.async_wait(tcp::socket::wait_write,
+        write_wait_pending_ = true;
+        writable_ = false;
+        socket_.async_wait(tcp::socket::wait_write,
                            [this](const error_code& ec)
                            {
-                               _write_wait_pending = false;
-                               _writable = ec != asio::error::operation_aborted;
+                               write_wait_pending_ = false;
+                               writable_ = ec != asio::error::operation_aborted;
                            });
     }
-    if (_receive_handler && ! _wait_pending)
+    if (receive_handler_ && ! wait_pending_)
     {
-        _wait_pending = true;
-        _readable = false;
-        _socket.async_wait(tcp::socket::wait_read,
+        wait_pending_ = true;
+        readable_ = false;
+        socket_.async_wait(tcp::socket::wait_read,
                            [this](const error_code& ec)
                            {
-                               _wait_pending = false;
-                               _readable = ec != asio::error::operation_aborted;
+                               wait_pending_ = false;
+                               readable_ = ec != asio::error::operation_aborted;
                            });
     }
 }
 
 bool PlatformSocket::waitWritable()
 {
-    if (! _socket.is_open())
+    if (! socket_.is_open())
     {
         return false;
     }
 
-    if (_receive_handler && isReadableNow())
+    if (receive_handler_ && isReadableNow())
     {
-        _readable = false;
-        _receive_handler();
+        readable_ = false;
+        receive_handler_();
         return true; // Try to send again
     }
 
     // The wait is limited, as a safety net in case an event would be missed
-    _io.restart();
-    _io.run_one_for(std::chrono::milliseconds(100));
+    io_.restart();
+    io_.run_one_for(std::chrono::milliseconds(100));
 
-    _writable = false;
-    if (_receive_handler && _readable)
+    writable_ = false;
+    if (receive_handler_ && readable_)
     {
-        _readable = false;
+        readable_ = false;
         if (isReadableNow())
         {
-            _receive_handler();
+            receive_handler_();
         }
     }
 
-    return _socket.is_open();
+    return socket_.is_open();
 }
 
 void PlatformSocket::prepareConnectedSocket()
 {
     error_code ignored;
     // The messages are sent as a whole, we don't want them to wait for anything
-    _socket.set_option(tcp::no_delay(true), ignored);
+    socket_.set_option(tcp::no_delay(true), ignored);
     // All the waits are done by us, so that the thread never blocks on something that may take a long time
-    _socket.non_blocking(true, ignored);
+    socket_.non_blocking(true, ignored);
 }
 
 socket_size PlatformSocket::readExact(char* output, std::size_t size)
 {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(_receive_timeout);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(receive_timeout_);
     std::size_t received = 0;
 
     while (received < size)
@@ -383,10 +383,10 @@ socket_size PlatformSocket::readExact(char* output, std::size_t size)
         }
 
         error_code ec;
-        received += _socket.read_some(asio::buffer(output + received, size - received), ec);
+        received += socket_.read_some(asio::buffer(output + received, size - received), ec);
         if (ec && ec != asio::error::would_block && ec != asio::error::try_again)
         {
-            _last_error = ec.value();
+            last_error_ = ec.value();
             return -1;
         }
     }
@@ -413,20 +413,20 @@ socket_size PlatformSocket::readBytes(std::size_t size, char* output)
         return 0;
     }
 
-    if (! waitReadable(_receive_timeout, false))
+    if (! waitReadable(receive_timeout_, false))
     {
         return 0;
     }
 
     error_code ec;
-    const std::size_t received = _socket.read_some(asio::buffer(output, size), ec);
+    const std::size_t received = socket_.read_some(asio::buffer(output, size), ec);
     if (ec == asio::error::would_block || ec == asio::error::try_again)
     {
         return 0;
     }
     if (ec)
     {
-        _last_error = ec.value();
+        last_error_ = ec.value();
         return -1;
     }
 
@@ -435,13 +435,13 @@ socket_size PlatformSocket::readBytes(std::size_t size, char* output)
 
 bool PlatformSocket::setReceiveTimeout(int timeout)
 {
-    _receive_timeout = timeout;
+    receive_timeout_ = timeout;
     return true;
 }
 
 void PlatformSocket::setReceiveHandler(const std::function<void()>& handler)
 {
-    _receive_handler = handler;
+    receive_handler_ = handler;
 }
 
 bool PlatformSocket::waitForReadable(int timeout)
@@ -453,13 +453,13 @@ bool PlatformSocket::isReadableNow()
 {
     char byte;
     error_code ec;
-    _socket.receive(asio::buffer(&byte, 1), tcp::socket::message_peek, ec);
+    socket_.receive(asio::buffer(&byte, 1), tcp::socket::message_peek, ec);
     return ec != asio::error::would_block && ec != asio::error::try_again;
 }
 
 bool PlatformSocket::waitReadable(int timeout, bool interruptible)
 {
-    if (! _socket.is_open())
+    if (! socket_.is_open())
     {
         return false;
     }
@@ -470,43 +470,43 @@ bool PlatformSocket::waitReadable(int timeout, bool interruptible)
     {
         if (isReadableNow())
         {
-            _readable = false;
+            readable_ = false;
             return true;
         }
 
         // A wake-up request received while we were busy (e.g. sending) is not lost
-        if (interruptible && _wake_requested.exchange(false))
+        if (interruptible && wake_requested_.exchange(false))
         {
             return false;
         }
 
-        if (! _wait_pending)
+        if (! wait_pending_)
         {
-            _wait_pending = true;
-            _readable = false;
-            _socket.async_wait(tcp::socket::wait_read,
+            wait_pending_ = true;
+            readable_ = false;
+            socket_.async_wait(tcp::socket::wait_read,
                                [this](const error_code& ec)
                                {
-                                   _wait_pending = false;
+                                   wait_pending_ = false;
                                    // On errors we also report that the socket is readable, so that the error is handled by the reading method
-                                   _readable = ec != asio::error::operation_aborted;
+                                   readable_ = ec != asio::error::operation_aborted;
                                });
         }
 
         // What may have arrived since the first check is not notified if it was before the operation above was started
         if (isReadableNow())
         {
-            _readable = false;
+            readable_ = false;
             return true;
         }
 
         const auto remaining = std::max(deadline - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero());
-        _io.restart();
-        const std::size_t handled = _io.run_one_for(remaining);
+        io_.restart();
+        const std::size_t handled = io_.run_one_for(remaining);
 
-        if (_readable)
+        if (readable_)
         {
-            _readable = false;
+            readable_ = false;
             if (isReadableNow())
             {
                 return true;
@@ -514,7 +514,7 @@ bool PlatformSocket::waitReadable(int timeout, bool interruptible)
             // Spurious event, e.g. for something that has been read in the meantime
         }
 
-        if (handled == 0 || ! _socket.is_open())
+        if (handled == 0 || ! socket_.is_open())
         {
             // Timeout
             return false;
@@ -523,7 +523,7 @@ bool PlatformSocket::waitReadable(int timeout, bool interruptible)
         if (interruptible)
         {
             // Woken up, or spurious event
-            _wake_requested.exchange(false);
+            wake_requested_.exchange(false);
             return false;
         }
     }
@@ -531,12 +531,12 @@ bool PlatformSocket::waitReadable(int timeout, bool interruptible)
 
 void PlatformSocket::wake()
 {
-    _wake_requested = true;
+    wake_requested_ = true;
 
     // A single pending operation is enough, however many messages are sent in the meantime
-    if (! _wake_pending.exchange(true))
+    if (! wake_pending_.exchange(true))
     {
-        asio::post(_io, [this]() { _wake_pending = false; });
+        asio::post(io_, [this]() { wake_pending_ = false; });
     }
 }
 
@@ -544,8 +544,8 @@ void PlatformSocket::runUntil(const bool& done)
 {
     while (! done)
     {
-        _io.restart();
-        if (_io.run_one() == 0)
+        io_.restart();
+        if (io_.run_one() == 0)
         {
             break;
         }
@@ -554,5 +554,5 @@ void PlatformSocket::runUntil(const bool& done)
 
 int PlatformSocket::getNativeErrorCode()
 {
-    return _last_error;
+    return last_error_;
 }

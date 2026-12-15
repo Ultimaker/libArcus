@@ -251,20 +251,20 @@ private:
      */
     socket_size readExact(char* output, std::size_t size);
 
-    boost::asio::io_context _io;
-    boost::asio::ip::tcp::socket _socket;
-    boost::asio::ip::tcp::acceptor _acceptor;
+    boost::asio::io_context io_;
+    boost::asio::ip::tcp::socket socket_;
+    boost::asio::ip::tcp::acceptor acceptor_;
 
-    int _receive_timeout; ///< Maximum waiting time for the read-related methods, in milliseconds.
-    bool _wait_pending; ///< Is there an operation waiting for the socket to be readable?
-    bool _readable; ///< Set by the operation waiting for the socket to be readable.
-    bool _write_wait_pending; ///< Is there an operation waiting for the socket to be writable?
-    bool _writable; ///< Set by the operation waiting for the socket to be writable.
-    std::atomic<std::thread::id> _socket_thread; ///< The thread that uses the socket, once it is created.
-    std::function<void()> _receive_handler; ///< Called to receive data while the sending is blocked.
-    std::atomic<bool> _wake_requested; ///< Has wake() been called since the last wait?
-    std::atomic<bool> _wake_pending; ///< Is there a wake-up operation that has not been handled yet?
-    std::atomic<int> _last_error; ///< Last error code reported by the system.
+    int receive_timeout_; ///< Maximum waiting time for the read-related methods, in milliseconds.
+    bool wait_pending_; ///< Is there an operation waiting for the socket to be readable?
+    bool readable_; ///< Set by the operation waiting for the socket to be readable.
+    bool write_wait_pending_; ///< Is there an operation waiting for the socket to be writable?
+    bool writable_; ///< Set by the operation waiting for the socket to be writable.
+    std::atomic<std::thread::id> socket_thread_; ///< The thread that uses the socket, once it is created.
+    std::function<void()> receive_handler_; ///< Called to receive data while the sending is blocked.
+    std::atomic<bool> wake_requested_; ///< Has wake() been called since the last wait?
+    std::atomic<bool> wake_pending_; ///< Is there a wake-up operation that has not been handled yet?
+    std::atomic<int> last_error_; ///< Last error code reported by the system.
 };
 } // namespace Private
 } // namespace Arcus
