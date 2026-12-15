@@ -65,6 +65,8 @@ jobs:
         uses: ultimaker/cura-workflows/.github/actions/setup-build-environment@main
         with:
           install_system_dependencies: true
+          # WARNING Remove this once the CURA-13431_make-arcus-faster branch of conan-config is merged: it contains the settings needed for the recent Apple clang versions
+          conan_config_branch: CURA-13431_make-arcus-faster
 
       - name: Install dependencies and build the unit tests
         shell: bash
