@@ -1,262 +1,558 @@
 // Copyright (c) 2022 Ultimaker B.V.
 // libArcus is released under the terms of the LGPLv3 or higher.
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdint>
+#include <vector>
+
+#include <boost/asio/buffer.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/asio/post.hpp>
 
 #include "PlatformSocket_p.h"
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <errno.h>
-#include <netinet/in.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <unistd.h>
-#endif
-
-#ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0x0 // Don't request NOSIGNAL on systems where this is not implemented.
-#endif
-
-#ifndef MSG_DONTWAIT
-#define MSG_DONTWAIT 0x0
-#endif
-
 using namespace Arcus::Private;
+namespace asio = boost::asio;
+using asio::ip::tcp;
+using boost::system::error_code;
 
-#ifdef _WIN32
-void initializeWSA()
+namespace
 {
-    static bool wsaInitialized = false;
+// Messages use the network byte order (big endian)
+std::array<char, 4> encodeUInt32(uint32_t value)
+{
+    return { static_cast<char>((value >> 24) & 0xff), static_cast<char>((value >> 16) & 0xff), static_cast<char>((value >> 8) & 0xff), static_cast<char>(value & 0xff) };
+}
 
-    if (! wsaInitialized)
+uint32_t decodeUInt32(const std::array<char, 4>& bytes)
+{
+    return (static_cast<uint32_t>(static_cast<unsigned char>(bytes[0])) << 24) | (static_cast<uint32_t>(static_cast<unsigned char>(bytes[1])) << 16)
+         | (static_cast<uint32_t>(static_cast<unsigned char>(bytes[2])) << 8) | static_cast<uint32_t>(static_cast<unsigned char>(bytes[3]));
+}
+} // namespace
+
+PlatformSocket::PlatformSocket()
+    : socket_(io_)
+    , acceptor_(io_)
+    , receive_timeout_(250)
+    , wait_pending_(false)
+    , readable_(false)
+    , write_wait_pending_(false)
+    , writable_(false)
+    , socket_thread_(std::thread::id())
+    , wake_requested_(false)
+    , wake_pending_(false)
+    , last_error_(0)
+{
+}
+
+PlatformSocket::~PlatformSocket()
+{
+    closeNow();
+}
+
+bool PlatformSocket::create()
+{
+    // The actual socket is opened when connecting or binding, and from now on only this thread uses it
+    socket_thread_ = std::this_thread::get_id();
+
+    // Forget anything that was asked for a previous use of the socket
+    wake_requested_ = false;
+    io_.restart();
+    io_.poll();
+    return true;
+}
+
+bool PlatformSocket::isSocketThread() const
+{
+    const std::thread::id socket_thread = socket_thread_;
+    return socket_thread == std::thread::id() || socket_thread == std::this_thread::get_id();
+}
+
+bool PlatformSocket::connect(const std::string& address, uint16_t port)
+{
+    error_code ec;
+    const asio::ip::address_v4 ip = asio::ip::make_address_v4(address, ec);
+    if (ec)
     {
-        WSADATA wsaData;
-        WSAStartup(MAKEWORD(2, 2), &wsaData);
-        wsaInitialized = true;
-    }
-}
-#endif
-
-// Create a sockaddr_in structure from an address and port.
-sockaddr_in createAddress(const std::string& address, uint16_t port)
-{
-    sockaddr_in a;
-    a.sin_family = AF_INET;
-#ifdef _WIN32
-    InetPton(AF_INET, address.c_str(), &(a.sin_addr)); // Note: Vista and higher only.
-#else
-    ::inet_pton(AF_INET, address.c_str(), &(a.sin_addr));
-#endif
-    a.sin_port = htons(port);
-    return a;
-}
-
-Arcus::Private::PlatformSocket::PlatformSocket()
-{
-#ifdef _WIN32
-    initializeWSA();
-#endif
-}
-
-Arcus::Private::PlatformSocket::~PlatformSocket()
-{
-}
-
-bool Arcus::Private::PlatformSocket::create()
-{
-    _socket_id = ::socket(AF_INET, SOCK_STREAM, 0);
-    return _socket_id != -1;
-}
-
-bool Arcus::Private::PlatformSocket::connect(const std::string& address, uint16_t port)
-{
-    auto address_data = createAddress(address, port);
-    int result = ::connect(_socket_id, reinterpret_cast<sockaddr*>(&address_data), sizeof(address_data));
-    return result == 0;
-}
-
-bool Arcus::Private::PlatformSocket::bind(const std::string& address, uint16_t port)
-{
-    auto address_data = createAddress(address, port);
-    int result = ::bind(_socket_id, reinterpret_cast<sockaddr*>(&address_data), sizeof(address_data));
-    return result == 0;
-}
-
-bool Arcus::Private::PlatformSocket::listen(int backlog)
-{
-    int result = ::listen(_socket_id, backlog);
-    return result == 0;
-}
-
-bool Arcus::Private::PlatformSocket::accept()
-{
-    int new_socket = ::accept(_socket_id, 0, 0);
-
-#ifdef _WIN32
-    ::closesocket(_socket_id);
-#else
-    ::close(_socket_id);
-#endif
-
-    if (new_socket == -1)
-    {
+        last_error_ = ec.value();
         return false;
     }
-    else
+
+    bool done = false;
+    socket_.async_connect(tcp::endpoint(ip, port),
+                          [&](const error_code& result)
+                          {
+                              ec = result;
+                              done = true;
+                          });
+    runUntil(done);
+
+    if (ec)
     {
-        _socket_id = new_socket;
+        last_error_ = ec.value();
+        error_code ignored;
+        socket_.close(ignored);
+        return false;
+    }
+
+    prepareConnectedSocket();
+    return true;
+}
+
+bool PlatformSocket::bind(const std::string& address, uint16_t port)
+{
+    error_code ec;
+    const asio::ip::address_v4 ip = asio::ip::make_address_v4(address, ec);
+    if (! ec)
+    {
+        const tcp::endpoint endpoint(ip, port);
+        acceptor_.open(endpoint.protocol(), ec);
+        if (! ec)
+        {
+            // The reuse of the address is deliberately not enabled, so that binding fails if the port is already used
+            acceptor_.bind(endpoint, ec);
+        }
+    }
+
+    if (ec)
+    {
+        last_error_ = ec.value();
+        return false;
+    }
+
+    return true;
+}
+
+bool PlatformSocket::listen(int backlog)
+{
+    error_code ec;
+    acceptor_.listen(backlog, ec);
+    if (ec)
+    {
+        last_error_ = ec.value();
+        return false;
+    }
+
+    return true;
+}
+
+bool PlatformSocket::accept()
+{
+    error_code ec;
+    bool done = false;
+    acceptor_.async_accept(socket_,
+                           [&](const error_code& result)
+                           {
+                               ec = result;
+                               done = true;
+                           });
+    runUntil(done);
+
+    // We don't want any other connection
+    error_code ignored;
+    acceptor_.close(ignored);
+
+    if (ec)
+    {
+        last_error_ = ec.value();
+        return false;
+    }
+
+    prepareConnectedSocket();
+    return true;
+}
+
+bool PlatformSocket::close()
+{
+    if (! isSocketThread())
+    {
+        // The socket thread may be blocked, e.g. in accept(), and it is the only one that can safely use the socket. It will
+        // complete the pending operation with an error as soon as it handles this request.
+        asio::post(io_, [this]() { closeNow(); });
         return true;
     }
+
+    return closeNow();
 }
 
-bool Arcus::Private::PlatformSocket::close()
+bool PlatformSocket::closeNow()
 {
-    int result = 0;
-#ifdef _WIN32
-    result = ::closesocket(_socket_id);
-#else
-    result = ::close(_socket_id);
-#endif
+    error_code ec;
+    error_code ignored;
+    socket_.close(ec);
+    acceptor_.close(ignored);
 
-    return result == 0;
+    // Let the handlers of the operations that have just been cancelled complete
+    io_.restart();
+    io_.poll();
+    wait_pending_ = false;
+    readable_ = false;
+    write_wait_pending_ = false;
+    writable_ = false;
+
+    if (ec)
+    {
+        last_error_ = ec.value();
+        return false;
+    }
+
+    return true;
 }
 
-bool Arcus::Private::PlatformSocket::shutdown(PlatformSocket::ShutdownDirection direction)
+bool PlatformSocket::shutdown(PlatformSocket::ShutdownDirection direction)
 {
-    int flag = 0;
+    if (! isSocketThread())
+    {
+        asio::post(io_, [this, direction]() { shutdown(direction); });
+        return true;
+    }
+
+    tcp::socket::shutdown_type type = tcp::socket::shutdown_both;
     switch (direction)
     {
     case ShutdownDirection::ShutdownRead:
-#ifdef _WIN32
-        flag = SD_RECEIVE;
-#else
-        flag = SHUT_RD;
-#endif
+        type = tcp::socket::shutdown_receive;
         break;
     case ShutdownDirection::ShutdownWrite:
-#ifdef _WIN32
-        flag = SD_SEND;
-#else
-        flag = SHUT_WR;
-#endif
+        type = tcp::socket::shutdown_send;
         break;
     case ShutdownDirection::ShutdownBoth:
-#ifdef _WIN32
-        flag = SD_BOTH;
-#else
-        flag = SHUT_RDWR;
-#endif
+        type = tcp::socket::shutdown_both;
+        break;
     }
 
-    return (::shutdown(_socket_id, flag) == 0);
+    error_code ec;
+    socket_.shutdown(type, ec);
+    if (ec)
+    {
+        last_error_ = ec.value();
+        return false;
+    }
+
+    return true;
 }
 
-void Arcus::Private::PlatformSocket::flush()
+void PlatformSocket::flush()
 {
-    char* buffer = new char[256];
-    socket_size num = 0;
+    std::vector<char> buffer(4096);
+    error_code ec;
 
-    while (num > 0)
+    std::size_t available = socket_.available(ec);
+    while (! ec && available > 0)
     {
-        num = ::recv(_socket_id, buffer, 256, MSG_DONTWAIT);
+        const std::size_t read = socket_.read_some(asio::buffer(buffer.data(), std::min(available, buffer.size())), ec);
+        if (ec)
+        {
+            break;
+        }
+        available -= std::min(available, read);
+        if (available == 0)
+        {
+            available = socket_.available(ec);
+        }
     }
 }
 
-socket_size Arcus::Private::PlatformSocket::writeUInt32(uint32_t data)
+socket_size PlatformSocket::writeUInt32(uint32_t data)
 {
-    uint32_t temp = htonl(data);
-    socket_size sent_size = ::send(_socket_id, reinterpret_cast<const char*>(&temp), 4, MSG_NOSIGNAL);
-    return sent_size;
+    const std::array<char, 4> bytes = encodeUInt32(data);
+    return writeBytes(bytes.size(), bytes.data());
 }
 
-socket_size Arcus::Private::PlatformSocket::writeBytes(std::size_t size, const char* data)
+socket_size PlatformSocket::writeBytes(std::size_t size, const char* data)
 {
-    return ::send(_socket_id, data, size, MSG_NOSIGNAL);
-}
-
-socket_size Arcus::Private::PlatformSocket::readUInt32(uint32_t* output)
-{
-#ifndef _WIN32
-    errno = 0;
-#endif
-
-    uint32_t buffer;
-    socket_size num = ::recv(_socket_id, reinterpret_cast<char*>(&buffer), 4, 0);
-
-    if (num != 4)
+    std::size_t written = 0;
+    bool retry_after_wait_started = false;
+    while (written < size)
     {
-#ifdef _WIN32
-        if (num == WSAETIMEDOUT)
+        error_code ec;
+        const std::size_t sent = socket_.write_some(asio::buffer(data + written, size - written), ec);
+        written += sent;
+        if (sent > 0)
         {
-            return 0;
+            retry_after_wait_started = false;
         }
-        else if (WSAGetLastError() == WSAETIMEDOUT)
-        {
-            return 0;
-        }
-#else
-        if (errno == EAGAIN)
-        {
-            return 0;
-        }
-#endif
 
+        if (ec == asio::error::would_block || ec == asio::error::try_again)
+        {
+            // The system buffer is full, we have to wait for the other side to receive the data
+            startWaitsForWriting();
+            if (! retry_after_wait_started)
+            {
+                // The buffer may have been emptied between the failure and the start of the waits, which does not trigger the events. So try again before waiting.
+                retry_after_wait_started = true;
+                continue;
+            }
+
+            if (! waitWritable())
+            {
+                return -1;
+            }
+        }
+        else if (ec)
+        {
+            last_error_ = ec.value();
+            return -1;
+        }
+    }
+
+    return static_cast<socket_size>(written);
+}
+
+void PlatformSocket::startWaitsForWriting()
+{
+    if (! write_wait_pending_)
+    {
+        write_wait_pending_ = true;
+        writable_ = false;
+        socket_.async_wait(tcp::socket::wait_write,
+                           [this](const error_code& ec)
+                           {
+                               write_wait_pending_ = false;
+                               writable_ = ec != asio::error::operation_aborted;
+                           });
+    }
+    if (receive_handler_ && ! wait_pending_)
+    {
+        wait_pending_ = true;
+        readable_ = false;
+        socket_.async_wait(tcp::socket::wait_read,
+                           [this](const error_code& ec)
+                           {
+                               wait_pending_ = false;
+                               readable_ = ec != asio::error::operation_aborted;
+                           });
+    }
+}
+
+bool PlatformSocket::waitWritable()
+{
+    if (! socket_.is_open())
+    {
+        return false;
+    }
+
+    if (receive_handler_ && isReadableNow())
+    {
+        readable_ = false;
+        receive_handler_();
+        return true; // Try to send again
+    }
+
+    // The wait is limited, as a safety net in case an event would be missed
+    io_.restart();
+    io_.run_one_for(std::chrono::milliseconds(100));
+
+    writable_ = false;
+    if (receive_handler_ && readable_)
+    {
+        readable_ = false;
+        if (isReadableNow())
+        {
+            receive_handler_();
+        }
+    }
+
+    return socket_.is_open();
+}
+
+void PlatformSocket::prepareConnectedSocket()
+{
+    error_code ignored;
+    // The messages are sent as a whole, we don't want them to wait for anything
+    socket_.set_option(tcp::no_delay(true), ignored);
+    // All the waits are done by us, so that the thread never blocks on something that may take a long time
+    socket_.non_blocking(true, ignored);
+}
+
+socket_size PlatformSocket::readExact(char* output, std::size_t size)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(receive_timeout_);
+    std::size_t received = 0;
+
+    while (received < size)
+    {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (! waitReadable(static_cast<int>(std::max<std::chrono::milliseconds::rep>(remaining, 0)), false))
+        {
+            // Nothing at all is not an error, but a partial value is
+            return received == 0 ? 0 : -1;
+        }
+
+        error_code ec;
+        received += socket_.read_some(asio::buffer(output + received, size - received), ec);
+        if (ec && ec != asio::error::would_block && ec != asio::error::try_again)
+        {
+            last_error_ = ec.value();
+            return -1;
+        }
+    }
+
+    return static_cast<socket_size>(size);
+}
+
+socket_size PlatformSocket::readUInt32(uint32_t* output)
+{
+    std::array<char, 4> bytes;
+    const socket_size result = readExact(bytes.data(), bytes.size());
+    if (result == static_cast<socket_size>(bytes.size()))
+    {
+        *output = decodeUInt32(bytes);
+    }
+
+    return result;
+}
+
+socket_size PlatformSocket::readBytes(std::size_t size, char* output)
+{
+    if (size == 0)
+    {
+        return 0;
+    }
+
+    if (! waitReadable(receive_timeout_, false))
+    {
+        return 0;
+    }
+
+    error_code ec;
+    const std::size_t received = socket_.read_some(asio::buffer(output, size), ec);
+    if (ec == asio::error::would_block || ec == asio::error::try_again)
+    {
+        return 0;
+    }
+    if (ec)
+    {
+        last_error_ = ec.value();
         return -1;
     }
 
-    *output = ntohl(buffer);
-    return num;
+    return static_cast<socket_size>(received);
 }
 
-socket_size Arcus::Private::PlatformSocket::readBytes(std::size_t size, char* output)
+bool PlatformSocket::setReceiveTimeout(int timeout)
 {
-#ifndef _WIN32
-    errno = 0;
-#endif
+    receive_timeout_ = timeout;
+    return true;
+}
 
-    socket_size num = ::recv(_socket_id, output, size, 0);
+void PlatformSocket::setReceiveHandler(const std::function<void()>& handler)
+{
+    receive_handler_ = handler;
+}
 
-#ifdef _WIN32
-    if (num == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT)
+bool PlatformSocket::waitForReadable(int timeout)
+{
+    return waitReadable(timeout, true);
+}
+
+bool PlatformSocket::isReadableNow()
+{
+    char byte;
+    error_code ec;
+    socket_.receive(asio::buffer(&byte, 1), tcp::socket::message_peek, ec);
+    return ec != asio::error::would_block && ec != asio::error::try_again;
+}
+
+bool PlatformSocket::waitReadable(int timeout, bool interruptible)
+{
+    if (! socket_.is_open())
     {
-        return 0;
+        return false;
     }
-#else
-    if (num <= 0 && errno == EAGAIN)
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+
+    while (true)
     {
-        return 0;
+        if (isReadableNow())
+        {
+            readable_ = false;
+            return true;
+        }
+
+        // A wake-up request received while we were busy (e.g. sending) is not lost
+        if (interruptible && wake_requested_.exchange(false))
+        {
+            return false;
+        }
+
+        if (! wait_pending_)
+        {
+            wait_pending_ = true;
+            readable_ = false;
+            socket_.async_wait(tcp::socket::wait_read,
+                               [this](const error_code& ec)
+                               {
+                                   wait_pending_ = false;
+                                   // On errors we also report that the socket is readable, so that the error is handled by the reading method
+                                   readable_ = ec != asio::error::operation_aborted;
+                               });
+        }
+
+        // What may have arrived since the first check is not notified if it was before the operation above was started
+        if (isReadableNow())
+        {
+            readable_ = false;
+            return true;
+        }
+
+        const auto remaining = std::max(deadline - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero());
+        io_.restart();
+        const std::size_t handled = io_.run_one_for(remaining);
+
+        if (readable_)
+        {
+            readable_ = false;
+            if (isReadableNow())
+            {
+                return true;
+            }
+            // Spurious event, e.g. for something that has been read in the meantime
+        }
+
+        if (handled == 0 || ! socket_.is_open())
+        {
+            // Timeout
+            return false;
+        }
+
+        if (interruptible)
+        {
+            // Woken up, or spurious event
+            wake_requested_.exchange(false);
+            return false;
+        }
     }
-#endif
-
-    return num;
 }
 
-bool Arcus::Private::PlatformSocket::setReceiveTimeout(int timeout)
+void PlatformSocket::wake()
 {
-    int result = 0;
-#ifdef _WIN32
-    result = ::setsockopt(_socket_id, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-    return result != SOCKET_ERROR;
-#else
-    timeval t;
-    t.tv_sec = 0;
-    t.tv_usec = timeout * 1000;
-    result = ::setsockopt(_socket_id, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&t), sizeof(t));
-    return result == 0;
-#endif
+    wake_requested_ = true;
+
+    // A single pending operation is enough, however many messages are sent in the meantime
+    if (! wake_pending_.exchange(true))
+    {
+        asio::post(io_, [this]() { wake_pending_ = false; });
+    }
 }
 
-int Arcus::Private::PlatformSocket::getNativeErrorCode()
+void PlatformSocket::runUntil(const bool& done)
 {
-#ifdef _WIN32
-    return WSAGetLastError();
-#else
-    return errno;
-#endif
+    while (! done)
+    {
+        io_.restart();
+        if (io_.run_one() == 0)
+        {
+            break;
+        }
+    }
+}
+
+int PlatformSocket::getNativeErrorCode()
+{
+    return last_error_;
 }

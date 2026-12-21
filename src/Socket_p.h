@@ -15,19 +15,6 @@
 #include <unordered_map>
 #include <cstdint>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <unistd.h>
-#endif
-
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <google/protobuf/message.h>
@@ -67,6 +54,8 @@ class Socket::Private
 public:
     Private() : state(SocketState::Initial), next_state(SocketState::Initial), received_close(false), port(0), thread(nullptr)
     {
+        // The sending is blocked if the other side does not receive, so we have to receive the data it may be sending to us
+        platform_socket.setReceiveHandler([this]() { receiveNextMessage(); });
     }
 
     void run();
@@ -74,6 +63,16 @@ public:
     void receiveNextMessage();
     void handleMessage(const std::shared_ptr<WireMessage>& wire_message);
     void checkConnectionState();
+
+    // Wake up the threads waiting for messages in takeNextMessage(), because there is a new message or the socket is closed.
+    // The mutex is taken first, so that a thread that has just checked that there is nothing to take but is not waiting yet cannot miss the notification.
+    void notifyReceivers()
+    {
+        {
+            std::lock_guard<std::mutex> lock(receiveQueueMutexBlock);
+        }
+        message_received_condition_variable.notify_all();
+    }
 
 #ifdef ARCUS_DEBUG
     void debug(const std::string& message);
@@ -250,7 +249,12 @@ void Socket::Private::run()
                 sendMessage(message);
             }
 
-            receiveNextMessage();
+            // Sleep until there is something to receive. The wait is interrupted as soon as there is a new message to send,
+            // and it is also limited so that the keepalive packets keep being sent.
+            if (platform_socket.waitForReadable(keep_alive_rate))
+            {
+                receiveNextMessage();
+            }
 
             if (next_state != SocketState::Error)
             {
@@ -334,7 +338,7 @@ void Socket::Private::run()
         }
     }
 
-    message_received_condition_variable.notify_all();
+    notifyReceivers();
 }
 
 // Send a message to the connected socket.
@@ -553,7 +557,7 @@ void Socket::Private::handleMessage(const std::shared_ptr<WireMessage>& wire_mes
         listener->messageReceived();
     }
 
-    message_received_condition_variable.notify_all();
+    notifyReceivers();
 }
 
 // Send a keepalive packet to check whether we are still connected.
