@@ -38,62 +38,57 @@ http://www.gnu.org/licenses/agpl.html
 ## System Requirements
 
 ### Windows
-- Python 3.6 or higher
+- Python 3.8 or higher
 - Ninja 1.10 or higher
 - VS2022 or higher
 - CMake 3.23 or higher
 - nmake
 - protobuf
 - zlib
-- Conan 1.56.0
+- Conan 2.7.0 or higher
 
 ### MacOs
-- Python 3.6 or higher
+- Python 3.8 or higher
 - Ninja 1.10 or higher
 - apply clang 11 or higher
 - CMake 3.23 or higher
 - make
 - protobuf
 - zlib
-- Conan 1.56.0
+- Conan 2.7.0 or higher
 
 ### Linux
-- Python 3.6 or higher
+- Python 3.8 or higher
 - Ninja 1.10 or higher
 - gcc 12 or higher
 - CMake 3.23 or higher
 - make
 - protobuf
 - zlib
-- Conan 1.56.0
+- Conan 2.7.0 or higher
 
 
 ## How To Build
 
-> **Note:**  
-> We are currently in the process of switch our builds and pipelines to an approach which uses [Conan](https://conan.io/)
-> and pip to manage our dependencies, which are stored on our JFrog Artifactory server and in the pypi.org.
-> At the moment not everything is fully ported yet, so bare with us.
-
 If you want to develop Cura with libArcus see the Cura Wiki: [Running Cura from source](https://github.com/Ultimaker/Cura/wiki/Running-Cura-from-Source)
-
-If you have never used [Conan](https://conan.io/) read their [documentation](https://docs.conan.io/en/latest/index.html)
-which is quite extensive and well maintained. Conan is a Python program and can be installed using pip
 
 ### 1. Configure Conan
 
+Install [Conan 2](https://docs.conan.io/2/installation.html) in a Python virtual environment and
+use [UltiMaker's Conan configuration](https://github.com/Ultimaker/conan-config).
+Conan 2 stores profiles separately from Conan 1. Skip `conan profile detect` only if you
+already have a working Conan 2 `default` profile for your compiler. If you copied a Conan 1
+profile into Conan 2 as `default`, back it up and use `conan profile detect --force` to replace it.
+
 ```bash
-pip install conan==1.56
-conan config install https://github.com/ultimaker/conan-config.git
-conan profile new default --detect --force
+python -m pip install "conan>=2.7.0,<3"
+conan config install https://github.com/Ultimaker/conan-config.git
+conan profile detect
 ```
 
-Community developers would have to remove the Conan cura repository because it requires credentials. 
-
-Ultimaker developers need to request an account for our JFrog Artifactory server at IT
-```bash
-conan remote remove cura
-```
+Keep the public `cura` remote enabled. Conan downloads `standardprojectsettings` and
+`sentrylibrary` from this remote without a login. If you previously removed `cura`,
+rerun the `conan config install` command above to restore it.
 
 ### 2. Clone libArcus
 ```bash
@@ -105,55 +100,57 @@ cd libArcus
 
 #### Release
 ```bash
-conan install . --build=missing --update
-# optional for a specific version: conan install . arcus/<version>@<user>/<channel> --build=missing --update
-cmake --preset release
-cmake --build --preset release
+conan install . -s build_type=Release --build=missing
+cmake --preset conan-release
+cmake --build --preset conan-release
 ```
 
 #### Debug
 
 ```bash
-conan install . --build=missing --update build_type=Debug
-cmake --preset debug
-cmake --build --preset debug
+conan install . -s build_type=Debug --build=missing
+cmake --preset conan-debug
+cmake --build --preset conan-debug
 ```
 
 ## Creating a new Arcus Conan package
 
-To create a new Arcus Conan package such that it can be used in Cura and Uranium, run the following command:
+Use the same profile and build type for libArcus and the consuming project. The examples below
+use Release. For Debug, use `-s build_type=Debug` with both `conan create` and `conan install`.
+
+In the consuming project's Conan recipe, require `arcus/<version>` using the version from
+[conandata.yml](conandata.yml). If the requirement includes a user and channel, match them
+when creating the package or registering an editable checkout. For example,
+`arcus/<version>@ultimaker/stable` is a separate reference and needs
+`--user=ultimaker --channel=stable` on both `conan create` and `conan editable add`.
+
+From the libArcus root, build and test the package in the local Conan cache. If you have a
+different system `protoc`, put the one from the Protobuf package specified in
+[conanfile.py](conanfile.py) first on your `PATH` before running the package test.
 
 ```shell
-conan create . arcus/<version>@<username>/<channel> --build=missing --update
+conan create . -s build_type=Release --build=missing
 ```
 
-This package will be stored in the local Conan cache (`~/.conan/data` or `C:\Users\username\.conan\data` ) and can be used in downstream
-projects, such as Cura and Uranium by adding it as a requirement in the `conanfile.py` or in `conandata.yml`.
-
-Note: Make sure that the used `<version>` is present in the conandata.yml in the libArcus root
-
-You can also specify the override at the commandline, to use the newly created package, when you execute the `conan install`
-command in the root of the consuming project, with:
-
+From the consuming project's root, install its dependencies.
 
 ```shell
-conan install . -build=missing --update --require-override=arcus/<version>@<username>/<channel>
+conan install . -s build_type=Release --build=missing
 ```
 
 ## Developing libArcus In Editable Mode
 
-You can use your local development repository downsteam by adding it as an editable mode package.
-This means you can test this in a consuming project without creating a new package for this project every time.
+To use your checkout without creating a package after each change, build libArcus as in step 3
+for the consuming project's build type. From the libArcus root, register the checkout under
+the same package reference the project requires.
 
 ```bash
-    conan editable add . arcus/<version>@<username>/<channel>
+conan editable add .
 ```
 
-Then in your downsteam projects (Cura) root directory override the package with your editable mode package.  
-
-```shell
-conan install . -build=missing --update --require-override=arcus/<version>@<username>/<channel>
-```
+To switch back to the cached package, run `conan editable remove .` from the libArcus root.
+After either change, rerun the consuming project's `conan install` command above with the
+same build type, then reconfigure and rebuild the project.
 
 ## Using the Socket
 
