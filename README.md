@@ -76,7 +76,9 @@ If you want to develop Cura with libArcus see the Cura Wiki: [Running Cura from 
 
 Install [Conan 2](https://docs.conan.io/2/installation.html) in a Python virtual environment and
 use [UltiMaker's Conan configuration](https://github.com/Ultimaker/conan-config).
-Skip `conan profile detect` if you already have a `default` profile for your compiler.
+Conan 2 stores profiles separately from Conan 1. Skip `conan profile detect` only if you
+already have a working Conan 2 `default` profile for your compiler. If you copied a Conan 1
+profile into Conan 2 as `default`, back it up and use `conan profile detect --force` to replace it.
 
 ```bash
 python -m pip install "conan>=2.7.0,<3"
@@ -113,36 +115,42 @@ cmake --build --preset conan-debug
 
 ## Creating a new Arcus Conan package
 
-From the libArcus root, build and test the package in the local Conan cache.
-The recipe reads the version from [conandata.yml](conandata.yml).
+Use the same profile and build type for libArcus and the consuming project. The examples below
+use Release. For Debug, use `-s build_type=Debug` with both `conan create` and `conan install`.
+
+In the consuming project's Conan recipe, require `arcus/<version>` using the version from
+[conandata.yml](conandata.yml). If the requirement includes a user and channel, match them
+when creating the package or registering an editable checkout. For example,
+`arcus/<version>@ultimaker/stable` is a separate reference and needs
+`--user=ultimaker --channel=stable` on both `conan create` and `conan editable add`.
+
+From the libArcus root, build and test the package in the local Conan cache. If you have a
+different system `protoc`, put the one from the Protobuf package specified in
+[conanfile.py](conanfile.py) first on your `PATH` before running the package test.
 
 ```shell
-conan create . --build=missing
+conan create . -s build_type=Release --build=missing
 ```
 
-In the consuming project, require the matching `arcus/<version>` in its Conan recipe and run
-the following command from that project's root.
+From the consuming project's root, install its dependencies.
 
 ```shell
-conan install . --build=missing
+conan install . -s build_type=Release --build=missing
 ```
 
 ## Developing libArcus In Editable Mode
 
-To use your local build without creating a package after each change, build libArcus for the
-same configuration as the consuming project, then run this from the libArcus root.
+To use your checkout without creating a package after each change, build libArcus as in step 3
+for the consuming project's build type. From the libArcus root, register the checkout under
+the same package reference the project requires.
 
 ```bash
 conan editable add .
 ```
 
-Conan now uses the local checkout for the matching `arcus/<version>` requirement.
-If the requirement includes a user and channel, pass `--user=<username> --channel=<channel>`
-to `conan create` or `conan editable add`.
-
 To switch back to the cached package, run `conan editable remove .` from the libArcus root.
-After either change, run `conan install . --build=missing` in the consuming project, then
-reconfigure and rebuild it.
+After either change, rerun the consuming project's `conan install` command above with the
+same build type, then reconfigure and rebuild the project.
 
 ## Using the Socket
 
